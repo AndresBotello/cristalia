@@ -32,6 +32,6 @@
 Temp_SampleScene_backup*.unity*
 Capturas_Video/
 
-# Claude / MCP (pueden contener tokens)
+# Claude / MCP 
 .claude/
 .mcp.json
