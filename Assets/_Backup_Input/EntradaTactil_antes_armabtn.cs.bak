@@ -1,0 +1,452 @@
+using System.Collections.Generic;
+using TMPro;
+using UnityEngine;
+using UnityEngine.EventSystems;
+using UnityEngine.InputSystem;
+using UnityEngine.InputSystem.LowLevel;
+using UnityEngine.InputSystem.UI;
+using UnityEngine.SceneManagement;
+using UnityEngine.UI;
+
+// Controles tactiles para Android. Crea un teclado y un raton virtuales del Input System,
+// asi todos los scripts existentes (Keyboard.current / Mouse.current) funcionan sin cambios.
+// En PC no hace nada (en el editor se activa con el menu Cristalia/Modo tactil).
+[DefaultExecutionOrder(-1000)]
+public class EntradaTactil : MonoBehaviour
+{
+    public static bool Activa;
+    static EntradaTactil inst;
+
+    const string PrefEditor = "Cristalia_Tactil";
+
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
+    static void Reiniciar() { Activa = false; inst = null; }
+
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+    static void Iniciar()
+    {
+        bool v = Application.isMobilePlatform;
+#if UNITY_EDITOR
+        v = UnityEditor.EditorPrefs.GetBool(PrefEditor, false);
+#endif
+        Activa = v;
+        if (!v || inst != null) return;
+        Screen.sleepTimeout = SleepTimeout.NeverSleep;
+        Application.targetFrameRate = 60;
+        Screen.orientation = ScreenOrientation.LandscapeLeft;
+        var go = new GameObject("EntradaTactil");
+        DontDestroyOnLoad(go);
+        inst = go.AddComponent<EntradaTactil>();
+    }
+
+    // ---------- estado ----------
+    Keyboard kb; Mouse ms;
+    readonly Dictionary<Key, int> mantenidas = new Dictionary<Key, int>();
+    readonly List<KeyValuePair<int, Key>> sueltas = new List<KeyValuePair<int, Key>>();
+    readonly HashSet<Key> ultimas = new HashSet<Key>();
+    Vector2 stickVec; Vector2 miraAcum; bool dispara, disparabaAntes, deltaPrev, correr;
+    static float SensMirar { get { return PlayerPrefs.GetFloat("Cristalia_SensTactil", 3.6f); } }   // sube/baja este valor para ajustar la velocidad de giro
+
+    Canvas canvas; GameObject grupoJuego, grupoSiempre; ZonaStickTactil zonaStick;
+    Image botonCorrer; Sprite circulo;
+    RectTransform stickBase, stickKnob;
+    float tEventSystem;
+    int stickId = -1, lookId = -1; Vector2 stickOrigen; BotonTactil[] botones; float tSoltar;
+    readonly HashSet<int> ignorados = new HashSet<int>();
+    readonly List<RaycastResult> rayRes = new List<RaycastResult>();
+
+    void Awake()
+    {
+        kb = InputSystem.AddDevice<Keyboard>("CristaliaTecladoTactil");
+        ms = InputSystem.AddDevice<Mouse>("CristaliaRatonTactil");
+        kb.MakeCurrent(); ms.MakeCurrent();
+        circulo = CrearCirculo();
+        ConstruirUI();
+        AsegurarEventSystem();
+        botones = GetComponentsInChildren<BotonTactil>(true);
+        SceneManager.sceneLoaded += AlCargarEscena;
+        Application.focusChanged += AlCambiarFoco;
+    }
+
+    void AlCargarEscena(Scene s, LoadSceneMode m) { LiberarTodo(true); }
+    void AlCambiarFoco(bool f) { if (!f) LiberarTodo(true); }
+
+    // suelta stick, disparo y botones (p. ej. tras cambiar de escena, cuando se pierde el 'pointer up')
+    void LiberarTodo(bool incluirCorrer)
+    {
+        stickVec = Vector2.zero; dispara = false; miraAcum = Vector2.zero; stickId = -1; lookId = -1; ignorados.Clear();
+        if (incluirCorrer) { correr = false; ColorCorrer(); }
+        if (zonaStick != null) zonaStick.Soltar();
+        foreach (var b in GetComponentsInChildren<BotonTactil>(true)) b.Soltar();
+        if (stickBase != null) ReposoStick();
+    }
+
+    void OnDestroy()
+    {
+        SceneManager.sceneLoaded -= AlCargarEscena; Application.focusChanged -= AlCambiarFoco;
+        if (inst == this) inst = null;
+        if (kb != null && kb.added) InputSystem.RemoveDevice(kb);
+        if (ms != null && ms.added) InputSystem.RemoveDevice(ms);
+    }
+
+    // ---------- teclas ----------
+    public void Mantener(Key k, bool on)
+    {
+        int n; mantenidas.TryGetValue(k, out n);
+        n = Mathf.Max(0, n + (on ? 1 : -1));
+        mantenidas[k] = n;
+    }
+
+    // pulsacion corta: se mantiene 3 frames para que wasPressedThisFrame no se pierda
+    public void Pulsar(Key k)
+    {
+        Mantener(k, true);
+        sueltas.Add(new KeyValuePair<int, Key>(Time.frameCount + 3, k));
+    }
+
+    // ---------- bucle ----------
+    void Update()
+    {
+        for (int i = sueltas.Count - 1; i >= 0; i--)
+            if (Time.frameCount >= sueltas[i].Key) { Mantener(sueltas[i].Value, false); sueltas.RemoveAt(i); }
+
+        bool menu = SceneManager.GetActiveScene().name == "MenuPrincipal";
+        bool ui = Pausa.EnPausa || Pausa.InterfazAbierta;
+        bool juego = !menu && !ui;
+        if (canvas.gameObject.activeSelf == menu) canvas.gameObject.SetActive(!menu);
+        if (grupoJuego.activeSelf != juego)
+        {
+            grupoJuego.SetActive(juego);
+            if (!juego) { stickVec = Vector2.zero; dispara = false; miraAcum = Vector2.zero; ReposoStick(); }
+        }
+
+        // sin ningun dedo en pantalla no puede haber nada pulsado (evita el stick pegado)
+        var ts = Touchscreen.current;
+        if (ts != null)
+        {
+            bool alguno = false;
+            foreach (var tc in ts.touches) if (tc.press.isPressed) { alguno = true; break; }
+            if (!alguno && (stickVec != Vector2.zero || dispara || stickId >= 0 || lookId >= 0)) LiberarTodo(false);
+            // ningun dedo: ningun boton puede seguir pulsado (p. ej. si el sistema cancela el toque y se pierde el 'pointer up')
+            tSoltar -= Time.unscaledDeltaTime;
+            if (!alguno && tSoltar <= 0f && botones != null) { tSoltar = 0.25f; foreach (var b in botones) if (b != null) b.Soltar(); }
+        }
+
+        tEventSystem -= Time.unscaledDeltaTime;
+        if (tEventSystem <= 0f) { tEventSystem = 1f; AsegurarEventSystem(); }
+
+        if (juego) ProcesarToques(); else { stickId = -1; lookId = -1; ignorados.Clear(); }
+        Enviar(juego);
+    }
+
+    bool SobreBoton(Vector2 pos)
+    {
+        var es = EventSystem.current; if (es == null) return false;
+        var ped = new PointerEventData(es) { position = pos };
+        rayRes.Clear(); es.RaycastAll(ped, rayRes);
+        foreach (var r in rayRes) if (r.gameObject != null && r.gameObject.GetComponentInParent<BotonTactil>() != null) return true;
+        return false;
+    }
+
+    // Lectura directa de los toques (sin umbral de arrastre de la UI): cada dedo se asigna al empezar
+    // a stick (izquierda) o mirada (resto) y se libera exactamente al levantarlo.
+    void ProcesarToques()
+    {
+        var ts = Touchscreen.current; if (ts == null) return;
+        float esc = Mathf.Max(0.01f, canvas.scaleFactor);
+        float radio = 130f * esc;
+        foreach (var tc in ts.touches)
+        {
+            int id = tc.touchId.ReadValue();
+            var fase = tc.phase.ReadValue();
+            Vector2 pos = tc.position.ReadValue();
+            if (id == 0 && fase == UnityEngine.InputSystem.TouchPhase.None) continue;
+            if (fase == UnityEngine.InputSystem.TouchPhase.Began)
+            {
+                if (SobreBoton(pos)) { ignorados.Add(id); continue; }
+                bool izq = pos.x < Screen.width * 0.45f && pos.y < Screen.height * 0.8f;
+                if (izq && stickId < 0) { stickId = id; stickOrigen = pos; MoverStick(pos / esc, Vector2.zero); }
+                else if (lookId < 0) lookId = id;
+                continue;
+            }
+            if (fase == UnityEngine.InputSystem.TouchPhase.Ended || fase == UnityEngine.InputSystem.TouchPhase.Canceled)
+            {
+                ignorados.Remove(id);
+                if (id == stickId) { stickId = -1; stickVec = Vector2.zero; ReposoStick(); }
+                if (id == lookId) lookId = -1;
+                continue;
+            }
+            if (id == stickId)
+            {
+                Vector2 d = (pos - stickOrigen) / radio;
+                if (d.magnitude > 1f) { stickOrigen = pos - d.normalized * radio; d = d.normalized; }   // el stick sigue al dedo: nunca se queda "pegado" en el borde
+                stickVec = d.magnitude < 0.12f ? Vector2.zero : d;
+                MoverStick(stickOrigen / esc, d * 120f);
+            }
+            else if (id == lookId)
+            {
+                Vector2 dl = tc.delta.ReadValue();
+                float v = dl.magnitude;
+                miraAcum += dl * (1f + Mathf.Clamp01(v / 40f) * 0.6f);   // ligera aceleracion en los barridos rapidos
+            }
+        }
+    }
+
+    void Enviar(bool juego)
+    {
+        var set = new HashSet<Key>();
+        foreach (var kv in mantenidas) if (kv.Value > 0) set.Add(kv.Key);
+        if (juego)
+        {
+            if (stickVec.y > 0.3f) set.Add(Key.W);
+            if (stickVec.y < -0.3f) set.Add(Key.S);
+            if (stickVec.x > 0.3f) set.Add(Key.D);
+            if (stickVec.x < -0.3f) set.Add(Key.A);
+            if (correr) set.Add(Key.LeftShift);
+        }
+        if (!set.SetEquals(ultimas))
+        {
+            ultimas.Clear(); foreach (var k in set) ultimas.Add(k);
+            var arr = new Key[set.Count]; set.CopyTo(arr);
+            InputSystem.QueueStateEvent(kb, new KeyboardState(arr));
+        }
+
+        bool d = juego && dispara;
+        Vector2 delta = juego ? miraAcum * SensMirar : Vector2.zero;
+        miraAcum = Vector2.zero;
+        bool hayDelta = delta.sqrMagnitude > 0f;
+        if (hayDelta || deltaPrev || d != disparabaAntes)
+        {
+            var st = new MouseState { position = new Vector2(-10000f, -10000f), delta = delta };
+            if (d) st = st.WithButton(MouseButton.Left, true);
+            InputSystem.QueueStateEvent(ms, st);
+        }
+        deltaPrev = hayDelta; disparabaAntes = d;
+    }
+
+    // ---------- eventos de UI ----------
+    public void FijarStick(Vector2 v) { stickVec = v; }
+    public void FijarDisparo(bool on) { dispara = on; }
+    public void SumarMirar(Vector2 d) { miraAcum += d; }
+
+    public void MoverStick(Vector2 localBase, Vector2 localKnob)
+    {
+        stickBase.anchoredPosition = localBase; stickKnob.anchoredPosition = localKnob;
+        stickBase.GetComponent<Image>().color = new Color(1, 1, 1, 0.35f);
+    }
+
+    public void ReposoStick()
+    {
+        stickBase.anchoredPosition = new Vector2(250, 250); stickKnob.anchoredPosition = Vector2.zero;
+        stickBase.GetComponent<Image>().color = new Color(1, 1, 1, 0.18f);
+    }
+
+    public float EscalaCanvas { get { return canvas.scaleFactor; } }
+
+    // ---------- construccion de la interfaz ----------
+    void AsegurarEventSystem()
+    {
+        var es = EventSystem.current;
+        if (es == null) es = Object.FindFirstObjectByType<EventSystem>();
+        if (es == null)
+        {
+            var g = new GameObject("EventSystem"); es = g.AddComponent<EventSystem>();
+        }
+        if (es.GetComponent<InputSystemUIInputModule>() == null)
+        {
+            var viejo = es.GetComponent<BaseInputModule>(); if (viejo != null) Destroy(viejo);
+            es.gameObject.AddComponent<InputSystemUIInputModule>();
+        }
+    }
+
+    static Sprite CrearCirculo()
+    {
+        int n = 128; var t = new Texture2D(n, n, TextureFormat.RGBA32, false);
+        t.wrapMode = TextureWrapMode.Clamp;
+        for (int y = 0; y < n; y++)
+            for (int x = 0; x < n; x++)
+            {
+                float dx = (x + 0.5f) / n * 2f - 1f, dy = (y + 0.5f) / n * 2f - 1f;
+                float r = Mathf.Sqrt(dx * dx + dy * dy);
+                float a = Mathf.Clamp01((1f - r) * 24f);
+                float borde = Mathf.Clamp01(1f - Mathf.Abs(r - 0.93f) * 22f);
+                float v = Mathf.Lerp(0.85f, 1f, borde);
+                t.SetPixel(x, y, new Color(v, v, v, a * Mathf.Lerp(0.55f, 1f, borde)));
+            }
+        t.Apply();
+        return Sprite.Create(t, new Rect(0, 0, n, n), new Vector2(0.5f, 0.5f), 100f);
+    }
+
+    void ConstruirUI()
+    {
+        var cg = new GameObject("CanvasTactil");
+        cg.transform.SetParent(transform, false);
+        canvas = cg.AddComponent<Canvas>();
+        canvas.renderMode = RenderMode.ScreenSpaceOverlay; canvas.sortingOrder = 50;
+        var sc = cg.AddComponent<CanvasScaler>();
+        sc.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+        sc.referenceResolution = new Vector2(1920, 1080); sc.matchWidthOrHeight = 0.5f;
+        cg.AddComponent<GraphicRaycaster>();
+
+        grupoJuego = Grupo("Juego", cg.transform);
+        grupoSiempre = Grupo("Siempre", cg.transform);
+
+        // zona de mirada (lado derecho) y de movimiento (lado izquierdo): invisibles, detras de los botones
+        var mirar = Zona("ZonaMirar", grupoJuego.transform, new Vector2(0.38f, 0f), new Vector2(1f, 1f));
+        mirar.gameObject.AddComponent<ZonaMirarTactil>().ctl = this;
+        var mover = Zona("ZonaMover", grupoJuego.transform, new Vector2(0f, 0f), new Vector2(0.38f, 0.75f));
+        var zs = mover.gameObject.AddComponent<ZonaStickTactil>(); zs.ctl = this; zs.zona = mover;
+
+        // stick visual
+        var sb = new GameObject("StickBase", typeof(RectTransform), typeof(Image));
+        sb.transform.SetParent(grupoJuego.transform, false);
+        stickBase = sb.GetComponent<RectTransform>(); stickBase.sizeDelta = new Vector2(300, 300);
+        stickBase.anchorMin = stickBase.anchorMax = Vector2.zero;
+        var ib = sb.GetComponent<Image>(); ib.sprite = circulo; ib.raycastTarget = false;
+        var sk = new GameObject("StickKnob", typeof(RectTransform), typeof(Image));
+        sk.transform.SetParent(sb.transform, false);
+        stickKnob = sk.GetComponent<RectTransform>(); stickKnob.sizeDelta = new Vector2(130, 130);
+        var ik = sk.GetComponent<Image>(); ik.sprite = circulo; ik.raycastTarget = false; ik.color = new Color(1, 1, 1, 0.8f);
+        zs.estaBase = stickBase; zs.estaKnob = stickKnob; zonaStick = zs;
+        ReposoStick();
+
+        // botones derecha (anclados abajo-derecha)
+        var rojo = new Color(1f, 0.35f, 0.3f, 0.85f);
+        var azul = new Color(0.35f, 0.7f, 1f, 0.8f);
+        var gris = new Color(0.8f, 0.8f, 0.85f, 0.7f);
+        var amar = new Color(1f, 0.85f, 0.35f, 0.8f);
+
+        Boton("DISPARAR", grupoJuego.transform, true, new Vector2(230, 300), 230, rojo, on => FijarDisparo(on));
+        Boton("SALTAR", grupoJuego.transform, true, new Vector2(470, 150), 170, azul, on => Mantener(Key.Space, on));
+        botonCorrer = Boton("CORRER", grupoJuego.transform, true, new Vector2(110, 540), 150, gris, on => { if (on) { correr = !correr; ColorCorrer(); } });
+        Boton("R\nRecargar", grupoJuego.transform, true, new Vector2(480, 380), 130, gris, on => { if (on) Pulsar(Key.R); });
+        Boton("C\nCafé", grupoJuego.transform, true, new Vector2(300, 590), 120, amar, on => { if (on) Pulsar(Key.C); });
+
+        // utilidades arriba-izquierda (linterna, dron, soltar)
+        Boton("F\nLuz", grupoJuego.transform, false, new Vector2(90, 505), 110, amar, on => { if (on) Pulsar(Key.F); }, true);
+        Boton("T\nDron", grupoJuego.transform, false, new Vector2(220, 505), 110, amar, on => { if (on) Pulsar(Key.T); }, true);
+        Boton("G\nSoltar", grupoJuego.transform, false, new Vector2(350, 505), 110, gris, on => { if (on) Pulsar(Key.G); }, true);
+
+        // armas 1-4 arriba-derecha
+        Key[] ds = { Key.Digit1, Key.Digit2, Key.Digit3, Key.Digit4 };
+        for (int i = 0; i < 4; i++)
+        {
+            var k = ds[i]; string n = (i + 1).ToString();
+            Boton(n, grupoJuego.transform, true, new Vector2(120 + 130 * (3 - i) + 140, 980), 110, gris, on => { if (on) Pulsar(k); }, true);
+        }
+
+        // siempre visibles: interactuar (E) y pausa (Esc)
+        Boton("E\nActuar", grupoSiempre.transform, true, new Vector2(700, 250), 170, amar, on => { if (on) Pulsar(Key.E); });
+        Boton("II", grupoSiempre.transform, false, new Vector2(960, 980), 90, gris, on => { if (on) Pulsar(Key.Escape); }, true);
+    }
+
+    void ColorCorrer()
+    {
+        if (botonCorrer != null) botonCorrer.color = correr ? new Color(0.4f, 1f, 0.5f, 0.95f) : new Color(0.8f, 0.8f, 0.85f, 0.7f);
+    }
+
+    static GameObject Grupo(string n, Transform p)
+    {
+        var g = new GameObject(n, typeof(RectTransform)); g.transform.SetParent(p, false);
+        var r = g.GetComponent<RectTransform>(); r.anchorMin = Vector2.zero; r.anchorMax = Vector2.one; r.offsetMin = r.offsetMax = Vector2.zero;
+        return g;
+    }
+
+    static RectTransform Zona(string n, Transform p, Vector2 min, Vector2 max)
+    {
+        var g = new GameObject(n, typeof(RectTransform), typeof(Image)); g.transform.SetParent(p, false);
+        var r = g.GetComponent<RectTransform>(); r.anchorMin = min; r.anchorMax = max; r.offsetMin = r.offsetMax = Vector2.zero;
+        var im = g.GetComponent<Image>(); im.color = new Color(0, 0, 0, 0); im.raycastTarget = false;   // stick/mirada se leen directamente en ProcesarToques
+        return r;
+    }
+
+    // pos: distancia al borde (derecho o izquierdo) y al borde inferior (o superior si arriba=true)
+    Image Boton(string txt, Transform padre, bool derecha, Vector2 pos, float tam, Color col, System.Action<bool> accion, bool arriba = false)
+    {
+        var g = new GameObject("Btn_" + txt.Replace("\n", " "), typeof(RectTransform), typeof(Image));
+        g.transform.SetParent(padre, false);
+        var r = g.GetComponent<RectTransform>();
+        float ay = arriba ? 1f : 0f;
+        r.anchorMin = r.anchorMax = new Vector2(derecha ? 1f : 0f, ay);
+        r.pivot = new Vector2(0.5f, 0.5f);
+        r.sizeDelta = new Vector2(tam, tam);
+        float y = arriba ? -(1080f - pos.y) : pos.y;
+        r.anchoredPosition = new Vector2(derecha ? -pos.x : pos.x, y);
+        var im = g.GetComponent<Image>(); im.sprite = circulo; im.color = col;
+        var tg = new GameObject("Txt", typeof(RectTransform)); tg.transform.SetParent(g.transform, false);
+        var tr = tg.GetComponent<RectTransform>(); tr.anchorMin = Vector2.zero; tr.anchorMax = Vector2.one; tr.offsetMin = tr.offsetMax = Vector2.zero;
+        var t = tg.AddComponent<TextMeshProUGUI>();
+        t.text = txt; t.alignment = TextAlignmentOptions.Center; t.color = new Color(0.05f, 0.07f, 0.12f, 1f);
+        t.fontSize = tam > 200 ? 38 : (tam > 140 ? 28 : 24); t.enableAutoSizing = true; t.fontSizeMin = 14; t.fontSizeMax = t.fontSize;
+        t.raycastTarget = false; t.fontStyle = FontStyles.Bold;
+        var b = g.AddComponent<BotonTactil>(); b.accion = accion; b.imagen = im; b.colorBase = col;
+        return im;
+    }
+}
+
+public class BotonTactil : MonoBehaviour, IPointerDownHandler, IPointerUpHandler
+{
+    public System.Action<bool> accion; public Image imagen; public Color colorBase;
+    bool abajo;
+    public void OnPointerDown(PointerEventData e)
+    {
+        if (abajo) return; abajo = true;
+        if (imagen != null) imagen.color = Color.Lerp(colorBase, Color.white, 0.5f);
+        if (accion != null) accion(true);
+    }
+    public void OnPointerUp(PointerEventData e)
+    {
+        if (!abajo) return; abajo = false;
+        if (imagen != null && accion != null) imagen.color = colorBase;
+        if (accion != null) accion(false);
+    }
+    public void Soltar() { if (abajo) { abajo = false; if (accion != null) accion(false); if (imagen != null) imagen.color = colorBase; } }
+    void OnDisable() { Soltar(); }
+}
+
+public class ZonaMirarTactil : MonoBehaviour, IDragHandler, IPointerDownHandler
+{
+    public EntradaTactil ctl;
+    public void OnPointerDown(PointerEventData e) { }
+    public void OnDrag(PointerEventData e) { if (ctl != null) ctl.SumarMirar(e.delta); }
+}
+
+public class ZonaStickTactil : MonoBehaviour, IPointerDownHandler, IDragHandler, IPointerUpHandler
+{
+    public EntradaTactil ctl; public RectTransform zona, estaBase, estaKnob;
+    Vector2 origenPantalla; int id = int.MinValue;
+
+    public void OnPointerDown(PointerEventData e)
+    {
+        if (id != int.MinValue) return;
+        id = e.pointerId; origenPantalla = e.position;
+        Vector2 local;
+        var canvasRect = (RectTransform)zona.root;
+        RectTransformUtility.ScreenPointToLocalPointInRectangle(canvasRect, e.position, null, out local);
+        // posicion relativa a la esquina inferior izquierda del canvas
+        local += canvasRect.rect.size * canvasRect.pivot;
+        ctl.MoverStick(local, Vector2.zero);
+    }
+
+    public void OnDrag(PointerEventData e)
+    {
+        if (e.pointerId != id) return;
+        float radio = 120f * ctl.EscalaCanvas;
+        Vector2 d = (e.position - origenPantalla) / radio;
+        if (d.magnitude > 1f) d.Normalize();
+        ctl.FijarStick(d);
+        var canvasRect = (RectTransform)zona.root;
+        Vector2 local;
+        RectTransformUtility.ScreenPointToLocalPointInRectangle(canvasRect, origenPantalla, null, out local);
+        local += canvasRect.rect.size * canvasRect.pivot;
+        ctl.MoverStick(local, d * 120f);
+    }
+
+    public void Soltar() { id = int.MinValue; if (ctl != null) { ctl.FijarStick(Vector2.zero); ctl.ReposoStick(); } }
+
+    public void OnPointerUp(PointerEventData e)
+    {
+        if (e.pointerId != id) return;
+        id = int.MinValue; ctl.FijarStick(Vector2.zero); ctl.ReposoStick();
+    }
+}
